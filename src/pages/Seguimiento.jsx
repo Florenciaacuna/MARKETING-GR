@@ -20,6 +20,7 @@ function Barra({ valor }) {
 export default function Seguimiento() {
   const [datos, setDatos] = useState(null)
   const [digitales, setDigitales] = useState([])
+  const [estados, setEstados] = useState([])
   const [error, setError] = useState('')
   const [agrupar, setAgrupar] = useState('sucursal')
   const [mes, setMes] = useState('')
@@ -28,7 +29,8 @@ export default function Seguimiento() {
     Promise.all([
       traerTodo(() => supabase.from('seguimiento').select('*').order('mes')),
       traerTodo(() => supabase.from('preventas_estado').select('mes,sub_origen,pagina').eq('estado', 'digital').order('id')),
-    ]).then(([s, d]) => { setDatos(s); setDigitales(d) }).catch(e => setError(e.message))
+      traerTodo(() => supabase.from('preventas_estado').select('mes,estado').order('id')),
+    ]).then(([s, d, e]) => { setDatos(s); setDigitales(d); setEstados(e) }).catch(e => setError(e.message))
   }, [])
 
   const meses = useMemo(() => datos ? valoresUnicos(datos, 'mes') : [], [datos])
@@ -38,8 +40,8 @@ export default function Seguimiento() {
     const m = new Map()
     for (const f of filtradas) {
       const k = f[agrupar] || 'Sin dato'
-      const g = m.get(k) || { clave: k, preventas: 0, digital: 0, presencial: 0, origen_no_registrado: 0, posibles: 0, sin_vinculo: 0 }
-      for (const c of ['preventas', 'digital', 'presencial', 'origen_no_registrado', 'posibles', 'sin_vinculo']) g[c] += Number(f[c]) || 0
+      const g = m.get(k) || { clave: k, preventas: 0, digital: 0, presencial: 0, sin_asignar: 0, posibles: 0, sin_vinculo: 0 }
+      for (const c of ['preventas', 'digital', 'presencial', 'sin_asignar', 'posibles', 'sin_vinculo']) g[c] += Number(f[c]) || 0
       m.set(k, g)
     }
     return [...m.values()].sort((a, b) => agrupar === 'mes' ? a.clave.localeCompare(b.clave) : b.preventas - a.preventas)
@@ -51,11 +53,20 @@ export default function Seguimiento() {
     return [...m.entries()].sort((a, b) => b[1] - a[1])
   }, [digitales, mes])
 
+  const R = useMemo(() => {
+    const c = {}
+    estados.filter(e => !mes || e.mes === mes).forEach(e => { c[e.estado] = (c[e.estado] || 0) + 1 })
+    const internas = c.interna || 0
+    const conVinculo = (c.digital || 0) + (c.presencial || 0) + (c.sin_asignar || 0)
+    const total = conVinculo + (c.posible || 0) + (c.sin_vinculo || 0) + internas
+    return { total, internas, digital: c.digital || 0, conVinculo, posibles: c.posible || 0, sin: c.sin_vinculo || 0 }
+  }, [estados, mes])
+
   if (error) return <Aviso tipo="error">{error}</Aviso>
   if (!datos) return <Cargando />
 
   const T = { pv: suma(filtradas, 'preventas'), dig: suma(filtradas, 'digital'), pres: suma(filtradas, 'presencial'),
-    nr: suma(filtradas, 'origen_no_registrado'), pos: suma(filtradas, 'posibles'), sin: suma(filtradas, 'sin_vinculo') }
+    nr: suma(filtradas, 'sin_asignar'), pos: suma(filtradas, 'posibles'), sin: suma(filtradas, 'sin_vinculo') }
 
   return (
     <div>
@@ -71,10 +82,18 @@ export default function Seguimiento() {
         ))}
       </div>
 
+      <div className="grid grid-cols-3 gap-3 mb-3">
+        <Tarjeta titulo="Preventas" valor={R.total} detalle={`${R.internas} internas excluidas`} />
+        <Tarjeta titulo="Con lead digital" valor={R.digital} color="#B5E000" />
+        <Tarjeta titulo="Con algún vínculo" valor={R.conVinculo} />
+        <Tarjeta titulo="Para confirmar" valor={R.posibles} color="#f0a030" detalle="ver pestaña Confirmar" />
+        <Tarjeta titulo="Sin vínculo" valor={R.sin} color="#ef5350" />
+      </div>
+
       <div className="grid grid-cols-4 gap-3 mb-4">
         <Tarjeta titulo="% con origen digital" valor={`${pct(T.dig, T.pv)}%`} detalle={`${T.dig} de ${T.pv} preventas (sin internas)`} color="#B5E000" />
         <Tarjeta titulo={ESTADOS.presencial.label} valor={T.pres} detalle={`${pct(T.pres, T.pv)}%`} />
-        <Tarjeta titulo={ESTADOS.no_registrado.label} valor={T.nr} detalle={`${pct(T.nr, T.pv)}%`} color="#f0a030" />
+        <Tarjeta titulo={ESTADOS.sin_asignar.label} valor={T.nr} detalle={`${pct(T.nr, T.pv)}%`} color="#f0a030" />
         <Tarjeta titulo="Sin vínculo / posibles" valor={T.sin + T.pos} detalle={`${T.sin} sin vínculo · ${T.pos} para confirmar`} color="#ef5350" />
       </div>
 
@@ -82,13 +101,13 @@ export default function Seguimiento() {
         <table className="dark-table">
           <thead><tr>
             <th>{AGRUPACIONES_SEGUIMIENTO.find(a => a.id === agrupar).titulo}</th><th>Preventas</th><th>Digital</th><th>Presencial</th>
-            <th>De Paso ±3d</th><th>Posibles</th><th>Sin vínculo</th><th>% digital</th>
+            <th>Sin asignar</th><th>Posibles</th><th>Sin vínculo</th><th>% digital</th>
           </tr></thead>
           <tbody>
             {grupos.map(g => (
               <tr key={g.clave}>
                 <td style={{ fontWeight: 600 }}>{g.clave}</td><td>{g.preventas}</td><td>{g.digital}</td><td>{g.presencial}</td>
-                <td>{g.origen_no_registrado}</td><td>{g.posibles}</td><td>{g.sin_vinculo}</td><td><Barra valor={pct(g.digital, g.preventas)} /></td>
+                <td>{g.sin_asignar}</td><td>{g.posibles}</td><td>{g.sin_vinculo}</td><td><Barra valor={pct(g.digital, g.preventas)} /></td>
               </tr>
             ))}
           </tbody>
