@@ -11,10 +11,16 @@ const esBasura = d => !d || new Set(d).size <= 2 || /(\d)\1{5,}/.test(d)
 // ── Teléfono ────────────────────────────────────────────────
 // Devuelve 10 dígitos (característica + número) cuando se puede, o 7-9 si vino sin característica.
 // Quita: 00 internacional, 54 país, 9 móvil, 0 troncal, 15 de celular.
+// También acepta números en notación científica (ej: 6.8e9 de Excel).
 export function normTel(v) {
+  if (v == null) return null
+  // Si viene como número (Excel / notación científica), convertir a entero antes
+  if (typeof v === 'number') v = Math.round(v)
   let d = soloDigitos(v)
   if (!d) return null
   if (d.startsWith('00')) d = d.slice(2)
+  // +549XXXXXXXXXX (13 dígitos con código país + 9 móvil) → quitar 549
+  if (d.startsWith('549') && d.length === 13) d = d.slice(3)
   if (d.startsWith('54') && d.length >= 12) d = d.slice(2)
   if (d.startsWith('9') && d.length === 11) d = d.slice(1)
   if (d.startsWith('0')) d = d.slice(1)
@@ -29,17 +35,32 @@ export function normTel(v) {
   return d
 }
 
+// ── Separar múltiples teléfonos en un mismo campo ───────────
+// Algunos vendedores cargan "2235123456/1134567890" o "2235-123456; 1134567890"
+// en un solo campo. Esta función los separa y normaliza todos.
+function separarTels(v) {
+  if (!v) return []
+  return String(v)
+    .split(/[\/;,]+/)
+    .map(s => normTel(s.trim()))
+    .filter(Boolean)
+}
+
 // ── DNI / CUIL / CUIT ───────────────────────────────────────
 // CUIL de persona (20/23/24/27-XXXXXXXX-X) → los 8 del medio son el DNI.
 // CUIT de empresa (30/33/34) → no es DNI.
+// DNI de relleno que cargan los vendedores cuando no lo tienen: se descartan
+const DNI_RELLENO = new Set(['12345678', '1234567', '123456789', '87654321', '7654321', '11223344', '12341234', '12121212', '10101010'])
 export function normDni(v) {
+  if (v == null) return null
+  if (typeof v === 'number') v = Math.round(v)
   let d = soloDigitos(v)
   if (d.length === 11) {
     if (['20', '23', '24', '27'].includes(d.slice(0, 2))) d = d.slice(2, 10)
     else return null
   }
   d = d.replace(/^0+/, '')
-  if (d.length < 6 || d.length > 8 || esBasura(d)) return null
+  if (d.length < 6 || d.length > 8 || esBasura(d) || DNI_RELLENO.has(d)) return null
   return d
 }
 export const esCuitEmpresa = v => ['30', '33', '34'].includes(soloDigitos(v).slice(0, 2)) && soloDigitos(v).length === 11
@@ -105,7 +126,9 @@ const soloDia = iso => (iso ? iso.slice(0, 10) : null)
 
 // ── Datos escondidos en el texto de la consulta ─────────────
 const RE_DNI   = /dni[^=:\d]{0,15}[=:]\s*([\d.]{7,11})/gi
-const RE_TEL   = /(?:whats ?app|tel[eé]fono|phone_number|n[uú]mero_de_tel[eé]fono|n[uú]mero_de_whatsapp|celular)[^\d+]{0,25}(\+?[\d\s-]{8,18})/gi
+const RE_TEL   = /(?:whats ?app|tel[eé]fono|phone_number|n[uú]mero_de_tel[eé]fono|n[uú]mero_de_whatsapp|n[uú]mero_de_tel[eé]fono|celular)[^\d+]{0,25}(\+?[\d\s-]{8,18})/gi
+// Tel en comentarios del Derivado: "Telefono: -1166188816" (el signo negativo se quita con soloDigitos)
+const RE_TEL_COMENTARIO = /Telefono:\s*[-]?([\d]{7,12})/gi
 const RE_EMAIL = /[\w.+-]+@[\w-]+\.[\w.-]+/g
 const RE_CAMP  = /\[([a-z0-9]{1,4})\]/i
 const RE_LINK_ANUNCIO = /https?:\/\/(?:www\.)?(?:instagram\.com\/p\/[\w-]+|fb\.me\/[\w-]+|facebook\.com\/[\w./?=-]+|auto\.mercadolibre\.com\.ar\/MLA-\d+)/i
@@ -124,8 +147,10 @@ const txt = v => (v == null || String(v).trim() === '' || String(v).trim() === '
 
 // ── Reporte "Leads por Facilitadores" (Celer) ───────────────
 export function leadDesdeCeler(r) {
-  const id = txt(r['ID'])
-  if (!id) return null
+  // ID viene como float desde Excel (2156426.0) → convertir a string entero para que el upsert matchee
+  const idRaw = r['ID']
+  const id = idRaw != null ? String(Math.round(Number(idRaw))) : null
+  if (!id || id === 'NaN') return null
   const consulta = txt(r['Consulta']) || ''
   const num = soloDigitos(r['TELNUMERO']), area = soloDigitos(r['TELCODAREA'])
   const telBase = num.length >= 10 || !area ? num : area + num
@@ -138,7 +163,7 @@ export function leadDesdeCeler(r) {
   return {
     fuente: 'celer',
     id_externo: id,
-    tramite: txt(r['JOB_SEQ']),
+    tramite: r['JOB_SEQ'] != null ? String(Math.round(Number(r['JOB_SEQ']))) : null,
     fecha: normFecha(r['Fecha de consulta']),
     nombre,
     nombre_tokens: tokens,
@@ -166,13 +191,65 @@ export function leadDesdeCeler(r) {
   }
 }
 
+// ── Conversaciones de Darwin (export CSV por marca) ─────────
+// Trae teléfono (WhatsApp) y nombre; no trae DNI ni mail. "Transferred to" es el asesor al que se derivó.
+export function leadDesdeDarwin(r) {
+  const contacto = soloDigitos(r['Contact'])
+  const fecha = normFecha(r['Created At'])
+  if (!contacto || !fecha) return null
+  const tel = normTel(contacto)
+  const tels = limpiarLista([tel])
+  const nombreDicho = txt(r['Nombre']), nombrePerfil = txt(r['Name'])
+  const tokens = limpiarLista([...tokensNombre(nombreDicho), ...tokensNombre(nombrePerfil)]).sort()
+  const claveNom = clave(tokensNombre(nombreDicho)) || clave(tokensNombre(nombrePerfil))
+  const origen = txt(r['Source']) || 'Sin dato'
+  const canal = txt(r['Channel Name'])
+  return {
+    fuente: 'darwin',
+    id_externo: `${contacto}|${canal || ''}|${fecha}`,
+    tramite: null,
+    fecha,
+    nombre: nombreDicho || nombrePerfil,
+    nombre_tokens: tokens,
+    nombre_clave: claveNom,
+    dnis: [],
+    tels,
+    tels8: ultimos8(tels),
+    tels7: ultimos7(tels),
+    emails: [],
+    emails_base: [],
+    origen_crudo: 'Internet',
+    sub_origen_crudo: origen,
+    origen_fuente: 'darwin',
+    origen_valor: origen,
+    campana: null,
+    sistema: 'Darwin',
+    vendedor: null,
+    facilitador: txt(r['Transferred to']),
+    setter: canal,
+    unidad: null,
+    pagina_url: null,
+    anuncio_link: txt(r['Link']),
+    anuncio_texto: txt(r['Interest']) || txt(r['Product Suggested']),
+    consulta: [txt(r['Marca']), txt(r['Interest']), txt(r['Tipo_compra']), txt(r['Pipeline'])].filter(Boolean).join(' · ') || null,
+  }
+}
+
 // ── Reporte "Derivado" (Autodealer / CRM) ───────────────────
 export function leadDesdeDerivado(r) {
   const id = txt(r['Nro Tramite'])
   if (!id) return null
   const nombre = txt(r['Cliente'])
   if (nombre && /NO USAR/i.test(nombre)) return null
-  const tels = limpiarLista([normTel(r['Telefono']), normTel(r['Celular'])])
+  const comentario = txt(r['Comentario Derivado']) || ''
+  // Leer Telefono y Celular: separarTels maneja múltiples números en un mismo campo (ej: "2235123456/1134567890")
+  // y normTel maneja notación científica de Excel y prefijos +54, 15, etc.
+  // También extraemos teléfonos del comentario ("Telefono: -1166188816 CLIENGO...")
+  const tels = limpiarLista([
+    ...separarTels(r['Telefono']),
+    ...separarTels(r['Celular']),
+    ...todos(RE_TEL_COMENTARIO, comentario).map(normTel),
+  ])
   const tokens = tokensNombre(nombre)
   const camp = String(r['Campaña'] || '').match(RE_CAMP)
   return {
@@ -202,7 +279,7 @@ export function leadDesdeDerivado(r) {
     pagina_url: null,
     anuncio_link: null,
     anuncio_texto: null,
-    consulta: null,
+    consulta: comentario.slice(0, 1500) || null,
   }
 }
 
@@ -216,7 +293,11 @@ export function preventaDesdePV(r) {
   const cuit = txt(r['CUIL CUIT'] ?? r['CUIL'])
   const dniDirecto = normDni(r['DNI'])
   const dniCuit = normDni(cuit)
-  const tels = limpiarLista(['CELULAR PERSONAL', 'TELEFONO PERSONAL', 'CELULAR LABORAL', 'TELEFONO LABORAL', 'TEL', 'CELULAR'].map(c => normTel(r[c])))
+  // separarTels en cada campo por si el vendedor cargó dos números en uno
+  const tels = limpiarLista([
+    ...['CELULAR PERSONAL', 'TELEFONO PERSONAL', 'CELULAR LABORAL', 'TELEFONO LABORAL', 'TEL', 'CELULAR']
+      .flatMap(c => separarTels(r[c]))
+  ])
   const tokens = tokensNombre(nombre)
   const conyuge = txt(r['NombreConyuge'] ?? r['NOMBRECONYUGE'] ?? r['NOMBRE CONYUGE'])
   const email = normEmail(r['EMAIL'])
@@ -241,11 +322,47 @@ export function preventaDesdePV(r) {
     email_base: emailBase(email),
     vendedor: txt(r['VENDEDOR'] ?? r['ASESOR']),
     unidad: txt(r['UNIDAD'] ?? r['TEAM']),
-    // Si algún día el reporte trae el Nº de trámite, se toma solo
     tramite_declarado: txt(r['NRO TRAMITE'] ?? r['Nro Tramite'] ?? r['TRAMITE'] ?? r['Tramite']),
     es_empresa: esCuitEmpresa(cuit) || RE_EMPRESA.test(nombre || ''),
-    // Flota interna del grupo: no cuenta para el % de vinculación
     es_interna: soloDigitos(cuit) === '30714219134' || /MOVILIS/i.test(nombre || '') && /RENT/i.test(nombre || ''),
+  }
+}
+
+// ── Reporte "Ingreso a salones" (turnera) ───────────────────
+// Es un COMPLEMENTO: no es un origen ni un lead. Sirve para:
+//   1) confirmar qué leads "De Paso" realmente pasaron por el salón, y
+//   2) hacer de puente preventa → ingreso → lead original (por trámite, DNI, teléfono o mail).
+// Se descartan solo los turnos BORRADO. Columna "Cuit" = DNI/CUIT del cliente; "N Tramite" = trámite del lead.
+export function ingresoDesdeTurnera(r) {
+  const id = txt(r['IDTURNO'])
+  if (!id) return null
+  const estado = txt(r['Estado'])
+  if (!estado || /BORRADO/i.test(estado)) return null
+  const nombre = txt(r['Nombre cliente'])
+  if (nombre && /NO USAR/i.test(nombre)) return null
+  const tokens = tokensNombre(nombre)
+  const tels = limpiarLista([...separarTels(r['Celular'])])
+  const email = normEmail(r['Correo'])
+  const tr = soloDigitos(r['N Tramite'])
+  return {
+    id_externo: id,
+    fecha: normFecha(r['Fecha turno']),
+    nombre,
+    nombre_tokens: tokens,
+    nombre_clave: clave(tokens),
+    dnis: limpiarLista([normDni(r['Cuit'])]),
+    tels,
+    tels8: ultimos8(tels),
+    tels7: ultimos7(tels),
+    emails: limpiarLista([email]),
+    emails_base: limpiarLista([emailBase(email)]),
+    tramite: tr.length >= 5 && !/^0+$/.test(tr) ? tr : null,
+    estado,
+    salon: txt(r['Salon']),
+    lead_internet: /internet/i.test(txt(r['Lead Internet']) || ''),
+    registro_por: txt(r['Usuario registró']),
+    turno_por: txt(r['Usuario levantó turno']),
+    detalle: txt(r['Detalle'])?.slice(0, 500) || null,
   }
 }
 
@@ -255,6 +372,8 @@ export function detectarReporte(fila) {
   if (cols.includes('PV/SOLICITUD') || cols.includes('TOTALPREVENTA')) return 'preventas'
   if (cols.includes('Nro Tramite') && cols.includes('Sub Origen')) return 'derivado'
   if (cols.includes('JOB_SEQ') || cols.includes('TELNUMERO')) return 'celer'
+  if (cols.includes('Contact') && cols.includes('Created At') && cols.includes('Channel Name')) return 'darwin'
+  if (cols.includes('IDTURNO') && cols.includes('N Tramite')) return 'turnera'
   return null
 }
 
