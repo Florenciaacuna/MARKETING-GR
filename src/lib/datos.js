@@ -17,3 +17,4 @@ export const valoresUnicos = (filas, campo) =>
 
 export const limpiarBusqueda = q => q.replace(/[,()%*]/g, ' ').trim()
 export { supabase }
+
