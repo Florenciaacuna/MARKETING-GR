@@ -40,7 +40,7 @@ function Catalogo({ cat }) {
 
   const visibles = (filas || []).filter(f => !buscar || cat.columnas.some(c => String(f[c.campo] ?? '').toLowerCase().includes(buscar.toLowerCase())))
 
-  const celda = (f, c) => c.tipo === 'bool'
+  const celda = (f, c) => c.lectura ? <span style={{ fontSize: 12 }}>{f[c.campo]}</span> : c.tipo === 'bool'
     ? <input type="checkbox" checked={!!f[c.campo]} onChange={e => guardarCampo(f, c.campo, e.target.checked)} />
     : c.opciones
       ? <select className="input-dark" value={f[c.campo] || ''} onChange={e => guardarCampo(f, c.campo, e.target.value)}>
