@@ -3,6 +3,8 @@ import * as XLSX from 'xlsx'
 import { supabase, traerTodo, valoresUnicos, limpiarBusqueda } from '../lib/datos'
 import { PESTANAS_VINCULOS, COLUMNAS_VINCULOS, FILTROS_VINCULOS, POR_PAGINA } from '../lib/config'
 import { EstadoBadge, Paginador, Cargando, Aviso, fmtFecha, usuarioDe } from '../components/ui'
+import Detalle from '../components/Detalle'
+import { nutrirConIA } from '../lib/cargar'
 
 const LS = 'gr_cols_vinculos'
 const leerCols = () => { try { return JSON.parse(localStorage.getItem(LS)) } catch { return null } }
@@ -22,6 +24,21 @@ export default function Vinculos({ session }) {
   const [verCols, setVerCols] = useState(false)
   const [abierta, setAbierta] = useState(null)
   const [version, setVersion] = useState(0)
+  const [mejorando, setMejorando] = useState(false)
+  const [msgMejora, setMsgMejora] = useState('')
+
+  async function mejorarCruce() {
+    setMejorando(true); setMsgMejora('Buscando información faltante en leads sin vínculo…')
+    try {
+      // nutrirConIA ya incluye un wait de 30s y luego ejecuta el cruce automáticamente
+      await nutrirConIA()
+      setMsgMejora('¡Listo! Actualizando tabla…')
+      setVersion(v => v + 1)
+    } catch (e) {
+      setMsgMejora('Error: ' + e.message)
+    }
+    setMejorando(false)
+  }
 
   const columnas = COLUMNAS_VINCULOS.filter(c => visibles.includes(c.campo))
 
@@ -76,6 +93,26 @@ export default function Vinculos({ session }) {
 
   return (
     <div>
+      {/* Botón mejorar cruce — solo visible en pestaña sin_vinculo */}
+      {pestana === 'sin_vinculo' && (
+        <div className="card mb-4" style={{ padding: '20px 24px', borderColor: '#338ced', borderWidth: 1 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ fontWeight: 700, color: '#338ced', fontSize: 15, marginBottom: 4 }}>⟳ Generar cruce mejorado</div>
+              <div style={{ fontSize: 12, color: '#7a9a72' }}>
+                Enriquece los leads sin vínculo leyendo el campo Consulta con IA, luego vuelve a cruzar automáticamente para encontrar más coincidencias.
+              </div>
+              {msgMejora && <div style={{ fontSize: 12, color: '#B5E000', marginTop: 8 }}>{msgMejora}</div>}
+            </div>
+            <button
+              style={{ background: '#338ced', color: '#fff', border: 'none', borderRadius: 8, padding: '12px 28px', fontSize: 14, fontWeight: 800, cursor: mejorando ? 'not-allowed' : 'pointer', opacity: mejorando ? 0.6 : 1, whiteSpace: 'nowrap', flexShrink: 0 }}
+              disabled={mejorando} onClick={mejorarCruce}>
+              {mejorando ? 'Mejorando…' : '⟳ Generar cruce mejorado'}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="filter-bar" style={{ marginBottom: 12 }}>
         {PESTANAS_VINCULOS.map(p => (
           <button key={p.id} className={pestana === p.id ? 'btn-primary' : 'btn-ghost'}
@@ -138,83 +175,6 @@ export default function Vinculos({ session }) {
 
       {abierta && <Detalle preventa={abierta} usuario={usuarioDe(session)}
         onCerrar={() => setAbierta(null)} onCambio={() => setVersion(v => v + 1)} />}
-    </div>
-  )
-}
-
-// ── Panel lateral: todos los leads vinculados a una preventa ─────────
-export function Detalle({ preventa: p, usuario, onCerrar, onCambio }) {
-  const [vincs, setVincs] = useState(null)
-  const [msg, setMsg] = useState('')
-  const [leadManual, setLeadManual] = useState('')
-  const [tramite, setTramite] = useState(p.tramite_declarado || '')
-
-  const cargar = useCallback(async () => {
-    const { data, error } = await supabase.from('vinculos_todos').select('*').eq('preventa_id', p.id)
-      .order('es_principal', { ascending: false }).order('fecha_lead', { ascending: false })
-    if (error) setMsg(error.message); else setVincs(data)
-  }, [p.id])
-  useEffect(() => { cargar() }, [cargar])
-
-  async function llamar(fn, args, ok) {
-    setMsg('')
-    const { data, error } = await supabase.rpc(fn, args)
-    if (error) { setMsg(error.message); return }
-    setMsg(typeof ok === 'function' ? ok(data) : ok); await cargar(); onCambio()
-  }
-
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.6)', zIndex: 50, display: 'flex', justifyContent: 'flex-end' }} onClick={onCerrar}>
-      <div style={{ width: 560, maxWidth: '100%', background: '#0d1a0d', borderLeft: '1px solid #253320', overflowY: 'auto', padding: 20 }} onClick={e => e.stopPropagation()}>
-        <div className="filter-bar" style={{ justifyContent: 'space-between' }}>
-          <div>
-            <div style={{ fontSize: 15, fontWeight: 800 }}>{p.nombre || 'Sin nombre'}</div>
-            <div style={{ fontSize: 11, color: '#7a9a72' }}>PV {p.pv} · {p.marca} · {fmtFecha(p.fecha)} · {p.vendedor || 'sin vendedor'} · {p.sucursal}</div>
-          </div>
-          <button className="btn-ghost" onClick={onCerrar}>Cerrar</button>
-        </div>
-        <div style={{ margin: '10px 0' }}><EstadoBadge estado={p.estado} /></div>
-        <div style={{ fontSize: 11, color: '#7a9a72', marginBottom: 12 }}>
-          DNI {p.dni || '—'} · Tel {(p.tels || []).join(', ') || '—'} · {p.email || 'sin email'}{p.conyuge ? ` · Cónyuge: ${p.conyuge}` : ''}
-        </div>
-
-        <div className="section-header"><h2>Leads vinculados</h2><span className="count-badge">{vincs?.length ?? '…'}</span></div>
-        {!vincs ? <Cargando /> : !vincs.length ? <Aviso>Esta preventa no tiene leads vinculados.</Aviso> : vincs.map(v => (
-          <div key={v.vinculo_id} className="card" style={{ marginBottom: 8, borderColor: v.es_principal ? 'rgba(181,224,0,.5)' : undefined }}>
-            <div className="filter-bar" style={{ justifyContent: 'space-between' }}>
-              <div style={{ fontSize: 12, fontWeight: 700 }}>
-                {v.sub_origen} <span style={{ color: '#7a9a72', fontWeight: 400 }}>· {v.origen} · {v.fuente}</span>
-              </div>
-              <div>
-                {v.es_principal && <span className="badge badge-green" style={{ marginRight: 4 }}>Principal</span>}
-                <span className={`badge ${v.nivel === 'seguro' ? 'badge-green' : v.nivel === 'probable' ? 'badge-blue' : 'badge-yellow'}`}>{v.nivel}</span>
-                <span className={`badge ${v.estado === 'confirmado' ? 'badge-green' : v.estado === 'rechazado' ? 'badge-red' : 'badge-gray'}`} style={{ marginLeft: 4 }}>{v.estado}</span>
-              </div>
-            </div>
-            <div style={{ fontSize: 11, color: '#7a9a72', marginTop: 4 }}>
-              {v.nombre_lead || 'sin nombre'} · {fmtFecha(v.fecha_lead)} · regla: {v.regla} · trámite {v.tramite || '—'}
-              {v.pagina ? ` · ${v.pagina}` : ''}{v.vendedor_lead ? ` · vendedor ${v.vendedor_lead}` : ''}
-            </div>
-            <div className="filter-bar" style={{ marginTop: 8 }}>
-              {v.estado !== 'confirmado' && <button className="btn-primary" onClick={() => llamar('confirmar_vinculo', { p_vinculo: v.vinculo_id, p_usuario: usuario }, 'Vínculo confirmado')}>Confirmar</button>}
-              {v.estado !== 'rechazado' && <button className="btn-ghost" onClick={() => llamar('rechazar_vinculo', { p_vinculo: v.vinculo_id, p_usuario: usuario }, 'Vínculo rechazado')}>Rechazar</button>}
-            </div>
-          </div>
-        ))}
-
-        <div className="section-header" style={{ marginTop: 16 }}><h2>Vincular a mano</h2></div>
-        <div className="filter-bar">
-          <input className="input-dark" placeholder="Nº de lead (id interno)" value={leadManual} onChange={e => setLeadManual(e.target.value)} />
-          <button className="btn-ghost" disabled={!leadManual} onClick={() => llamar('vincular_manual', { p_preventa: p.id, p_lead: Number(leadManual), p_usuario: usuario }, 'Vinculado')}>Vincular</button>
-        </div>
-        <div className="section-header" style={{ marginTop: 16 }}><h2>Declarar Nº de trámite</h2></div>
-        <div className="filter-bar">
-          <input className="input-dark" placeholder="Nº de trámite del lead" value={tramite} onChange={e => setTramite(e.target.value)} />
-          <button className="btn-ghost" disabled={!tramite} onClick={() => llamar('declarar_tramite', { p_preventa: p.id, p_tramite: tramite, p_usuario: usuario },
-            n => n > 0 ? `Trámite encontrado y vinculado (${n})` : 'Trámite guardado, pero ese trámite todavía no está cargado')}>Declarar</button>
-        </div>
-        {msg && <div style={{ marginTop: 12 }}><Aviso>{msg}</Aviso></div>}
-      </div>
     </div>
   )
 }
